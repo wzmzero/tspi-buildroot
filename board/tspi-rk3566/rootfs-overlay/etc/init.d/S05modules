@@ -1,0 +1,21 @@
+#!/bin/sh
+#
+# Load the kernel modules listed in /etc/modules (one per line, # comments).
+# devtmpfs has no hotplug helper here, so drivers built as modules for
+# on-board devices are loaded explicitly.
+
+case "$1" in
+start)
+	[ -r /etc/modules ] || exit 0
+	printf "Loading modules: "
+	grep -v '^\s*\(#\|$\)' /etc/modules | while read -r mod args; do
+		modprobe "$mod" $args && printf "%s " "$mod"
+	done
+	echo
+	;;
+stop|restart|reload)
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac

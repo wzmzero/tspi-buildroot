@@ -1,0 +1,25 @@
+# Additions to the vendor rockchip_linux_defconfig for the Taishan Pi.
+
+# The vendor tree has warnings with current GCC.
+# CONFIG_WERROR is not set
+
+# Console is the 8250 ttyS2, not fiq-debugger.
+# CONFIG_FIQ_DEBUGGER is not set
+
+# Wi-Fi: mainline brcmfmac + wpa_supplicant (nl80211) instead of bcmdhd.
+# CONFIG_WL_ROCKCHIP is not set
+# CONFIG_AP6XXX is not set
+CONFIG_CFG80211=m
+CONFIG_BRCMFMAC=m
+CONFIG_BRCMFMAC_SDIO=y
+
+# Bluetooth: BCM43430 on UART1 through the serdev hci_bcm driver.
+CONFIG_BT_HCIUART=m
+CONFIG_BT_HCIUART_SERDEV=y
+CONFIG_BT_HCIUART_H4=y
+CONFIG_BT_HCIUART_BCM=y
+
+# Mali-G52 (Bifrost) kbase for the vendor libmali.
+# CONFIG_MALI_MIDGARD is not set
+CONFIG_MALI_BIFROST=y
+CONFIG_MALI_PLATFORM_NAME="rk"

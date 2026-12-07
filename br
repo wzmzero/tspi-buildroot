@@ -1,0 +1,41 @@
+#!/bin/sh
+# Build a board from this BR2_EXTERNAL tree.
+#
+#   ./br <board> [make-target...]
+#
+# <board> is the directory name under board/ (e.g. tspi-rk3566).
+# Its defconfig is configs/<board with - as _>_defconfig and its
+# output directory is $BR2_SRC/output/<board>. BR2_SRC defaults to
+# ../buildroot next to this tree.
+set -eu
+
+EXT=$(cd "$(dirname "$0")" && pwd)
+BR2_SRC=$(cd "${BR2_SRC:-$EXT/../buildroot}" && pwd)
+
+if [ $# -lt 1 ]; then
+	echo "usage: $0 <board> [make-target...]" >&2
+	echo "boards:" >&2
+	for d in "$EXT"/board/*/; do echo "  $(basename "$d")" >&2; done
+	exit 1
+fi
+
+board=$1
+shift
+set -- "$EXT"/configs/"$(echo "$board" | tr - _)"_defconfig "$@"
+if [ ! -f "$1" ]; then
+	echo "no defconfig for board '$board' in $EXT/configs" >&2
+	exit 1
+fi
+defconfig=$(basename "$1")
+shift
+
+O=$BR2_SRC/output/$board
+# Existing builds embed absolute paths; reuse their original directory.
+if [ "$board" = tspi-rk3566 ] && [ ! -f "$O/.config" ] &&
+   [ -f "$BR2_SRC/output/taishanpi-rk3566/.config" ]; then
+	O=$BR2_SRC/output/taishanpi-rk3566
+fi
+if [ ! -f "$O/.config" ]; then
+	make -C "$BR2_SRC" O="$O" BR2_EXTERNAL="$EXT" "$defconfig"
+fi
+exec make -C "$BR2_SRC" O="$O" BR2_EXTERNAL="$EXT" "$@"

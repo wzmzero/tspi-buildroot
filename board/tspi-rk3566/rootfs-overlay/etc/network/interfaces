@@ -1,0 +1,13 @@
+auto lo
+iface lo inet loopback
+
+# On-board AP6212 (BCM43430) over SDIO. Networks live in /etc/wpa_supplicant.conf;
+# udhcpc runs in the background so boot does not wait for an access point.
+auto wlan0
+iface wlan0 inet manual
+	pre-up modprobe brcmfmac
+	wait-delay 15
+	up wpa_supplicant -B -i wlan0 -D nl80211 -c /etc/wpa_supplicant.conf
+	up udhcpc -b -R -i wlan0 -p /var/run/udhcpc.wlan0.pid -x hostname:$(hostname)
+	down kill $(cat /var/run/udhcpc.wlan0.pid) 2>/dev/null; true
+	down wpa_cli -i wlan0 terminate >/dev/null 2>&1; true

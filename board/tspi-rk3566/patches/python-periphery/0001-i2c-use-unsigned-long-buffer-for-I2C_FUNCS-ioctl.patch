@@ -1,0 +1,23 @@
+Subject: [PATCH] i2c: use unsigned long buffer for I2C_FUNCS ioctl
+
+Linux drivers/i2c/i2c-dev.c writes an unsigned long (8 bytes on 64-bit
+aarch64) for I2C_FUNCS. python-periphery 2.4.1 allocates a 4-byte
+array.array('I', [0]), which triggers Python 3.14's stricter fcntl.ioctl
+buffer-overflow check ("SystemError: buffer overflow").
+
+Use array.array('L', [0]) so the buffer matches unsigned long on both
+32-bit and 64-bit Linux architectures.
+
+Signed-off-by: tspi-buildroot
+---
+--- a/periphery/i2c.py
++++ b/periphery/i2c.py
+@@ -76,7 +76,7 @@ class I2C(object):
+         self._devpath = devpath
+ 
+         # Query supported functions
+-        buf = array.array('I', [0])
++        buf = array.array('L', [0])
+         try:
+             fcntl.ioctl(self._fd, I2C._I2C_IOC_FUNCS, buf, True)
+         except (OSError, IOError) as e:

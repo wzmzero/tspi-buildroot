@@ -1,0 +1,61 @@
+#!/bin/sh
+#
+# ADB over the Type-C OTG port: configfs gadget with a FunctionFS adbd.
+# 2207:0006 is Rockchip's ADB ID, covered by the DriverAssitant driver.
+
+G=/sys/kernel/config/usb_gadget/adb
+FFS=/dev/usb-ffs/adb
+
+start() {
+	printf "Starting adbd: "
+	mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+	if [ ! -d $G ]; then
+		mkdir $G $G/strings/0x409 $G/configs/b.1 $G/configs/b.1/strings/0x409 \
+			$G/functions/ffs.adb
+		echo 0x2207 > $G/idVendor
+		echo 0x0006 > $G/idProduct
+		echo "LCKFB" > $G/strings/0x409/manufacturer
+		echo "Taishan Pi" > $G/strings/0x409/product
+		tr -d '\0' < /proc/device-tree/serial-number > $G/strings/0x409/serialnumber 2>/dev/null ||
+			hostname > $G/strings/0x409/serialnumber
+		echo adb > $G/configs/b.1/strings/0x409/configuration
+		echo 500 > $G/configs/b.1/MaxPower
+		ln -s $G/functions/ffs.adb $G/configs/b.1/
+	fi
+	mkdir -p $FFS
+	mountpoint -q $FFS || mount -t functionfs adb $FFS
+	start-stop-daemon -S -b -q -m -p /var/run/adbd.pid -x /usr/bin/adbd
+	# The UDC can only be bound after adbd has written its descriptors.
+	n=0
+	while [ ! -e $FFS/ep1 ] && [ $n -lt 50 ]; do
+		sleep 0.1
+		n=$((n + 1))
+	done
+	ls /sys/class/udc > $G/UDC && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping adbd: "
+	[ -d $G ] && echo "" > $G/UDC 2>/dev/null
+	start-stop-daemon -K -q -p /var/run/adbd.pid
+	rm -f /var/run/adbd.pid
+	mountpoint -q $FFS && umount $FFS
+	echo "OK"
+}
+
+case "$1" in
+start)
+	start
+	;;
+stop)
+	stop
+	;;
+restart|reload)
+	stop
+	sleep 1
+	start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac

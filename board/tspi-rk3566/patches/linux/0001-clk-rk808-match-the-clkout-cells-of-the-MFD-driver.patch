@@ -1,0 +1,31 @@
+From: wzmzero <ziqiwenwenwen@gmail.com>
+Subject: [PATCH] clk: rk808: match the clkout cells of the MFD driver
+
+drivers/mfd/rk808.c registers the clock cells as "rk805-clkout",
+"rk808-clkout", "rk816-clkout", "rk817-clkout" and "rk818-clkout", but
+the id_table of this driver only lists "rkXXX-clk" names. With an
+id_table present the platform bus no longer falls back to the driver
+name, so no RK8xx 32 kHz output is ever registered. On RK809 boards
+everything using <&rk809 1> (the SDIO Wi-Fi power sequence and the
+Bluetooth LPO clock) stays in deferred probe.
+
+Add the cell names to the table.
+
+Upstream: not submitted (Rockchip develop-6.1)
+Signed-off-by: wzmzero <ziqiwenwenwen@gmail.com>
+---
+--- a/drivers/clk/clk-rk808.c
++++ b/drivers/clk/clk-rk808.c
+@@ -206,6 +206,12 @@
+ 	{ "rk816-clk", 0 },
+ 	{ "rk817-clk", 0 },
+ 	{ "rk818-clk", 0 },
++	/* Cell names registered by this tree's drivers/mfd/rk808.c */
++	{ "rk805-clkout", 0 },
++	{ "rk808-clkout", 0 },
++	{ "rk816-clkout", 0 },
++	{ "rk817-clkout", 0 },
++	{ "rk818-clkout", 0 },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(platform, rk8xx_clk_id_table);

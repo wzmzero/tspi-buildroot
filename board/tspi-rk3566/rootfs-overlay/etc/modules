@@ -1,0 +1,4 @@
+# Wi-Fi (AP6212A, SDIO)
+brcmfmac
+# Bluetooth (AP6212A, UART1)
+hci_uart

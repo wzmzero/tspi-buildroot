@@ -1,0 +1,18 @@
+config BR2_PACKAGE_RKNPU2
+	bool "rknpu2"
+	depends on BR2_aarch64
+	depends on BR2_TOOLCHAIN_USES_GLIBC
+	depends on BR2_INSTALL_LIBSTDCPP
+	help
+	  Rockchip RKNN runtime (librknnrt.so) and rknn_server for the
+	  RK356x/RK3588 NPU, from airockchip/rknn-toolkit2. Needs the
+	  rknpu kernel driver of the Rockchip vendor kernel.
+
+	  Also builds rknn_benchmark from the toolkit examples and installs
+	  the RK3566/RK3568 MobileNet v1 model in /usr/share/rknn as a
+	  test case.
+
+	  https://github.com/airockchip/rknn-toolkit2
+
+comment "rknpu2 needs an aarch64 glibc toolchain with C++"
+	depends on !BR2_aarch64 || !BR2_TOOLCHAIN_USES_GLIBC || !BR2_INSTALL_LIBSTDCPP

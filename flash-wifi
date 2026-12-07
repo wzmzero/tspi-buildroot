@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Flash a raw disk image to the Taishan Pi eMMC or TF card over SSH.
+
+    ./flash-wifi -H 192.168.0.85 [--tf] [--reboot] [image]
+
+The board must be running this system with network access and the build
+host's key in authorized_keys. The image (default:
+../buildroot/output/images/emmc.img, or sdcard.img with --tf) is streamed
+gzipped to `gunzip | dd` on the board, then read back and SHA-256 checked.
+
+The running root filesystem can't be overwritten, so write the other medium:
+with a TF card inserted the board boots it, and the eMMC is free to rewrite.
+
+The board's /etc/wpa_supplicant.conf is copied into the new image first, so
+the rewritten system rejoins the same network (--no-wifi-config skips this).
+"""
+import argparse, hashlib, os, shlex, subprocess, sys, tempfile, time, zlib
+
+# Controller node of each medium; Linux numbers mmcblk devices by probe order.
+TARGETS = {"emmc": "fe310000.mmc", "tf": "fe2b0000.mmc"}
+ROOTFS_OFFSET = 16 << 20         # genimage.cfg: rootfs partition offset
+CHUNK = 1 << 20
+# dropbear makes new host keys on each freshly written system, and the TF and
+# eMMC systems answer on the same address, so don't pin host keys here.
+SSH_OPTS = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+
+
+def die(msg):
+    sys.exit(f"flash-wifi: {msg}")
+
+
+def ssh(host, cmd, **kw):
+    return subprocess.run(["ssh", *SSH_OPTS, f"root@{host}", cmd], **kw)
+
+
+def remote(host, cmd):
+    r = ssh(host, cmd, capture_output=True, text=True)
+    if r.returncode:
+        die(f"'{cmd}' failed on the board:\n{r.stderr or r.stdout}")
+    return r.stdout
+
+
+def find_device(host, target):
+    """Return (device, size) of the target medium; refuse the running root."""
+    out = remote(host, "for b in /sys/block/mmcblk[0-9]; do "
+                       "echo dev $(basename $b) $(cat $b/size) $(readlink -f $b/device); done; "
+                       "echo root $(readlink -f /sys/dev/block/$(mountpoint -d /)); "
+                       "grep '^/dev/mmcblk' /proc/mounts | cut -d' ' -f1; true")
+    devs = {}
+    root, mounted = "", []
+    for line in out.splitlines():
+        f = line.split()
+        if f[0] == "dev":
+            devs[f[1]] = (int(f[2]) * 512, f[3])
+        elif f[0] == "root":
+            root = f[1] if len(f) > 1 else ""
+        else:
+            mounted.append(f[0])
+    for name, (size, path) in devs.items():
+        if f"/{TARGETS[target]}/" in path + "/":
+            if f"/{TARGETS[target]}/" in root:
+                other = "eMMC" if target == "tf" else "TF card"
+                die(f"the board is running from this medium (/dev/{name}); "
+                    f"boot it from the {other} first")
+            busy = [m for m in mounted if m.startswith(f"/dev/{name}")]
+            if busy:
+                die(f"{', '.join(busy)} mounted on the board; unmount first")
+            return f"/dev/{name}", size
+    die(f"no {target} device on the board (is the card inserted?)\n{out}")
+
+
+def carry_wifi_config(host, image):
+    """Copy the board's wpa_supplicant.conf into a temporary copy of the image."""
+    conf = remote(host, "cat /etc/wpa_supplicant.conf")
+    host_dir = os.path.normpath(os.path.join(os.path.dirname(image), "../host/sbin"))
+    debugfs = os.path.join(host_dir, "debugfs")
+    if not os.access(debugfs, os.X_OK):
+        die(f"{debugfs} not found; use --no-wifi-config")
+    tmp = tempfile.mkdtemp(prefix="flash-wifi.")
+    copy, fs, cf = (os.path.join(tmp, n) for n in ("image", "rootfs.ext4", "wpa_supplicant.conf"))
+    subprocess.run(["cp", "--sparse=always", image, copy], check=True)
+    with open(cf, "w") as f:
+        f.write(conf)
+    with open(copy, "rb") as src, open(fs, "wb") as dst:
+        src.seek(ROOTFS_OFFSET)
+        while buf := src.read(CHUNK):
+            dst.write(buf)
+    subprocess.run([debugfs, "-w", "-R", "rm /etc/wpa_supplicant.conf", fs],
+                   check=True, capture_output=True)
+    subprocess.run([debugfs, "-w", "-R", f"write {cf} /etc/wpa_supplicant.conf", fs],
+                   check=True, capture_output=True)
+    subprocess.run([debugfs, "-w", "-R", "sif /etc/wpa_supplicant.conf mode 0100600", fs],
+                   check=True, capture_output=True)
+    # debugfs can report command errors without a failing exit status.
+    got = subprocess.run([debugfs, "-R", "cat /etc/wpa_supplicant.conf", fs],
+                         check=True, capture_output=True, text=True).stdout
+    if got != conf:
+        die("could not write wpa_supplicant.conf into the image")
+    with open(fs, "rb") as src, open(copy, "r+b") as dst:
+        dst.seek(ROOTFS_OFFSET)
+        while buf := src.read(CHUNK):
+            dst.write(buf)
+    os.unlink(fs)
+    os.unlink(cf)
+    return copy, tmp
+
+
+def main():
+    here = os.path.dirname(os.path.realpath(__file__))
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("image", nargs="?")
+    ap.add_argument("-H", "--host", default=os.environ.get("TSPI_HOST"),
+                    help="board address (default: $TSPI_HOST)")
+    ap.add_argument("--tf", action="store_true", help="write the TF card instead of the eMMC")
+    ap.add_argument("--no-wifi-config", action="store_true",
+                    help="keep the image's own wpa_supplicant.conf")
+    ap.add_argument("--reboot", action="store_true", help="reboot the board afterwards")
+    args = ap.parse_args()
+    if not args.host:
+        die("give the board address with -H or $TSPI_HOST")
+    target = "tf" if args.tf else "emmc"
+    name = "TF" if args.tf else "eMMC"
+    if not args.image:
+        args.image = os.path.normpath(os.path.join(
+            here, "../buildroot/output/images", "sdcard.img" if args.tf else "emmc.img"))
+    try:
+        size = os.path.getsize(args.image)
+    except OSError as e:
+        die(f"{args.image}: {e.strerror}")
+
+    dev, dev_size = find_device(args.host, target)
+    if size % 512 or size > dev_size:
+        die(f"image size {size} must be a multiple of 512 and fit {dev} ({dev_size} bytes)")
+    print(f"{name} is {dev} on {args.host}, {dev_size >> 20} MiB")
+
+    image, tmp = args.image, None
+    if not args.no_wifi_config:
+        image, tmp = carry_wifi_config(args.host, args.image)
+        print("Copied the board's /etc/wpa_supplicant.conf into the image")
+    try:
+        digest = hashlib.sha256()
+        comp = zlib.compressobj(6, zlib.DEFLATED, 31)
+        p = subprocess.Popen(["ssh", *SSH_OPTS, f"root@{args.host}",
+                              f"gunzip -c | dd of={dev} bs=1M conv=fsync 2>/dev/null"],
+                             stdin=subprocess.PIPE)
+        t0, done, sent = time.time(), 0, 0
+        with open(image, "rb") as f:
+            while buf := f.read(CHUNK):
+                digest.update(buf)
+                z = comp.compress(buf)
+                p.stdin.write(z)
+                done, sent = done + len(buf), sent + len(z)
+                if done % (16 * CHUNK) == 0 or done == size:
+                    rate = sent / max(time.time() - t0, 1e-3) / 1024
+                    print(f"\r  {done * 100 // size:3d}%  {rate:5.0f} KiB/s on the wire",
+                          end="", flush=True)
+        p.stdin.write(comp.flush())
+        p.stdin.close()
+        if p.wait():
+            die(f"\nwriting {dev} failed")
+        print(f"\nWritten in {time.time() - t0:.0f} s; reading back")
+    finally:
+        if tmp:
+            os.unlink(image)
+            os.rmdir(tmp)
+
+    want = digest.hexdigest()
+    got = remote(args.host, f"sync; echo 3 > /proc/sys/vm/drop_caches; "
+                            f"head -c {size} {dev} | sha256sum").split()[0]
+    if got != want:
+        die(f"{name} read-back sha256 {got} != {want}")
+    print(f"{name} verified (sha256 {want[:16]}...)")
+
+    if args.reboot:
+        ssh(args.host, "reboot", capture_output=True)
+        print("Rebooting the board")
+
+
+if __name__ == "__main__":
+    main()

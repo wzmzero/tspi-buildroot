@@ -1,0 +1,30 @@
+From: wzmzero <ziqiwenwenwen@gmail.com>
+Subject: [PATCH] arm: dts: rk3566-lckfb-tspi: start vdd_npu at 0.9 V
+
+RK809 DCDC4 (vdd_npu) powers up at 0.5 V. The upstream DT marks it
+always-on without a fixed voltage, so U-Boot enables it at 0.5 V. The
+Rockchip vendor kernel attaches the NPU IOMMU to its power domain
+before the PMIC driver probes, the domain never acknowledges at that
+voltage and pm_domains panics ("failed to get ack on domain 'npu'").
+
+Set the boot voltage to 0.9 V, as LCKFB's SDK does.
+
+Upstream: not submitted
+Signed-off-by: wzmzero <ziqiwenwenwen@gmail.com>
+---
+--- a/arch/arm/dts/rk3566-lckfb-tspi-u-boot.dtsi
++++ b/arch/arm/dts/rk3566-lckfb-tspi-u-boot.dtsi
+@@ -18,3 +18,13 @@
+ &sdmmc1 {
+ 	status = "disabled";
+ };
++
++/*
++ * DCDC4 comes up at 0.5 V and the DT has no fixed voltage, so U-Boot only
++ * enables it. The Rockchip vendor kernel powers the NPU domain early (its
++ * IOMMU probes before the RK809 driver) and panics when the domain does
++ * not acknowledge at 0.5 V. LCKFB's SDK starts it at 0.9 V as well.
++ */
++&vdd_npu {
++	regulator-init-microvolt = <900000>;
++};

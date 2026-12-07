@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Flash a raw disk image to the Taishan Pi eMMC or TF card over the debug UART.
+
+    ./flash-serial [-d /dev/ttyUSB0] [--tf] [image]
+
+The image (default: ../buildroot/output/images/emmc.img, or sdcard.img with
+--tf) is gzipped, sent to
+U-Boot RAM with YMODEM (`loady`), unpacked with `unzip`, CRC-checked, written
+with `mmc write`, read back and CRC-checked again, then the board is reset.
+
+No USB download path is used, so this works when RockUSB transfers fail.
+The board must run a U-Boot with loady/unzip/mmc (the mainline build here
+does). If Linux is running, the script logs in as root and reboots; otherwise
+power-cycle the board when asked.
+"""
+import argparse, gzip, os, re, select, sys, termios, time, zlib
+
+# U-Boot device number and controller node of each medium on this board
+TARGETS = {"emmc": (0, "mmc@fe310000"), "tf": (1, "mmc@fe2b0000")}
+LOAD_ADDR = 0x10000000           # gzip data from loady
+IMAGE_ADDR = 0x20000000          # unpacked image
+VERIFY_ADDR = 0x40000000         # read-back copy
+MAX_IMAGE = VERIFY_ADDR - IMAGE_ADDR
+PROMPT = b"=> "
+ROOT_PASSWORD = os.environ.get("TSPI_ROOT_PASSWORD", "root")
+
+SOH, STX, EOT, ACK, NAK, CAN, CRC = 0x01, 0x02, 0x04, 0x06, 0x15, 0x18, 0x43
+
+
+def die(msg):
+    sys.exit(f"flash-serial: {msg}")
+
+
+class Serial:
+    def __init__(self, path, baud):
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        except OSError as e:
+            die(f"{path}: {e.strerror} (attach the CH340 to WSL; user needs the dialout group)")
+        a = termios.tcgetattr(self.fd)
+        a[0] = a[1] = a[3] = 0
+        a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        a[4] = a[5] = getattr(termios, f"B{baud}")
+        a[6][termios.VMIN] = a[6][termios.VTIME] = 0
+        termios.tcsetattr(self.fd, termios.TCSANOW, a)
+        termios.tcflush(self.fd, termios.TCIOFLUSH)
+
+    def write(self, data):
+        os.write(self.fd, data)
+        termios.tcdrain(self.fd)
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        return os.read(self.fd, 4096) if r else b""
+
+    def getc(self, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], end - time.time())
+            if r:
+                b = os.read(self.fd, 1)
+                if b:
+                    return b[0]
+        return None
+
+    def expect(self, patterns, timeout, poke=None):
+        """Read until one of the byte patterns appears; return (index, text)."""
+        buf, end = b"", time.time() + timeout
+        while time.time() < end:
+            if poke:
+                self.write(poke)
+            buf += self.read(0.05 if poke else 0.5)
+            for i, p in enumerate(patterns):
+                if p in buf:
+                    return i, buf.decode(errors="replace")
+        return None, buf.decode(errors="replace")
+
+    def run(self, cmd, timeout=10):
+        """Run a U-Boot command and return its output (without echo and prompt)."""
+        termios.tcflush(self.fd, termios.TCIFLUSH)
+        self.write(cmd.encode() + b"\r")
+        i, out = self.expect([b"\n" + PROMPT], timeout)
+        if i is None:
+            die(f"no prompt after '{cmd}':\n{out}")
+        return out.split("\n", 1)[1].rsplit("\n", 1)[0].replace("\r", "")
+
+
+def crc16(data):
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def ymodem_send(port, name, data):
+    def packet(seq, payload, size):
+        payload = payload.ljust(size, b"\x1a" if seq else b"\0")
+        c = crc16(payload)
+        return (bytes([STX if size == 1024 else SOH, seq & 0xFF, 0xFF - (seq & 0xFF)])
+                + payload + bytes([c >> 8, c & 0xFF]))
+
+    def send(pkt):
+        for _ in range(10):
+            port.write(pkt)
+            c = port.getc(10)
+            while c not in (ACK, NAK, CAN, None):
+                c = port.getc(10)
+            if c == ACK:
+                return
+            if c == CAN:
+                die("YMODEM transfer cancelled by U-Boot")
+        die("YMODEM: too many retries")
+
+    def wait_crc(timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            if port.getc(end - time.time()) == CRC:
+                return True
+        return False
+
+    if not wait_crc(30):
+        die("U-Boot loady did not start")
+    send(packet(0, name.encode() + b"\0" + str(len(data)).encode() + b"\0", 128))
+    wait_crc(10)
+    t0 = time.time()
+    for seq, off in enumerate(range(0, len(data), 1024), 1):
+        send(packet(seq, data[off:off + 1024], 1024))
+        if seq % 256 == 0 or off + 1024 >= len(data):
+            done = min(off + 1024, len(data))
+            rate = done / max(time.time() - t0, 1e-3) / 1024
+            print(f"\r  {done * 100 // len(data):3d}%  {rate:4.0f} KiB/s", end="", flush=True)
+    print()
+    for _ in range(10):
+        port.write(bytes([EOT]))
+        if port.getc(5) == ACK:
+            break
+    wait_crc(5)
+    send(packet(0, b"", 128))
+
+
+def reach_uboot(port):
+    """Get to the U-Boot prompt from whatever state the board is in."""
+    port.write(b"\x03\r")                    # also stops a running rockusb/ums
+    i, _ = port.expect([PROMPT, b"login:", b"# "], 2)
+    if i == 1:
+        port.write(b"root\r")
+        j, _ = port.expect([b"# ", b"assword:"], 5)
+        if j == 1:
+            port.write(ROOT_PASSWORD.encode() + b"\r")
+            j, _ = port.expect([b"# "], 10)
+        if j == 0:
+            i = 2
+    if i == 2:
+        print("Linux is running; rebooting into U-Boot")
+        port.write(b"reboot\r")
+    elif i is None:
+        print("No response; power-cycle the board now (waiting 60 s)")
+    if i != 0:
+        # Autoboot waits only a couple of seconds, so keep pressing a key.
+        if port.expect([PROMPT], 90, poke=b" ")[0] is None:
+            die("could not reach the U-Boot prompt")
+        time.sleep(0.3)
+        port.write(b"\x03\r")
+        port.expect([PROMPT], 2)
+
+
+def parse(pattern, text, what):
+    m = re.search(pattern, text)
+    if not m:
+        die(f"unexpected {what} output:\n{text}")
+    return m.group(1)
+
+
+def main():
+    here = os.path.dirname(os.path.realpath(__file__))
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("image", nargs="?")
+    ap.add_argument("--tf", action="store_true", help="write the TF card instead of the eMMC")
+    ap.add_argument("-d", "--device", default="/dev/ttyUSB0")
+    ap.add_argument("-b", "--baud", type=int, default=1500000)
+    ap.add_argument("--no-reset", action="store_true", help="stay in U-Boot afterwards")
+    args = ap.parse_args()
+    target = "tf" if args.tf else "emmc"
+    devnum, node = TARGETS[target]
+    name = "TF" if args.tf else "eMMC"
+    if not args.image:
+        args.image = os.path.normpath(os.path.join(
+            here, "../buildroot/output/images", "sdcard.img" if args.tf else "emmc.img"))
+
+    try:
+        image = open(args.image, "rb").read()
+    except OSError as e:
+        die(f"{args.image}: {e.strerror}")
+    if len(image) % 512 or len(image) > MAX_IMAGE:
+        die(f"image size {len(image)} must be a multiple of 512 and at most {MAX_IMAGE}")
+    blocks = len(image) // 512
+    crc = f"{zlib.crc32(image):08x}"
+    packed = gzip.compress(image, compresslevel=6, mtime=0)
+    print(f"{args.image}: {len(image)} bytes, crc32 {crc}, {len(packed)} bytes gzipped")
+
+    port = Serial(args.device, args.baud)
+    reach_uboot(port)
+
+    out = port.run(f"mmc dev {devnum}") + port.run("mmc info")
+    if f"Device: {node}" not in out:
+        die(f"U-Boot mmc {devnum} is not the {name} ({node}):\n{out}")
+    print(f"{name}: " + ", ".join(l.strip() for l in out.splitlines()
+                               if l.startswith(("Name:", "Capacity:"))))
+
+    print(f"Sending over {args.device} (about {len(packed) // 90 // 1024 + 1} s)")
+    termios.tcflush(port.fd, termios.TCIFLUSH)
+    port.write(f"loady {LOAD_ADDR:#x}\r".encode())
+    ymodem_send(port, os.path.basename(args.image) + ".gz", packed)
+    port.expect([PROMPT], 5)
+
+    out = port.run(f"unzip {LOAD_ADDR:#x} {IMAGE_ADDR:#x}", 60)
+    if int(parse(r"Uncompressed size: (\d+)", out, "unzip")) != len(image):
+        die(f"unpacked size mismatch:\n{out}")
+    got = parse(r"==> ([0-9a-f]{8})", port.run(f"crc32 {IMAGE_ADDR:#x} {len(image):#x}", 60), "crc32")
+    if got != crc:
+        die(f"RAM copy crc32 {got} != {crc}; {name} not touched")
+    print(f"RAM copy verified (crc32 {got}); writing {blocks} blocks to {name}")
+
+    out = port.run(f"mmc write {IMAGE_ADDR:#x} 0 {blocks:#x}", 600)
+    if "written: OK" not in out:
+        die(f"mmc write failed:\n{out}")
+    out = port.run(f"mmc read {VERIFY_ADDR:#x} 0 {blocks:#x}", 600)
+    if "read: OK" not in out:
+        die(f"mmc read-back failed:\n{out}")
+    got = parse(r"==> ([0-9a-f]{8})", port.run(f"crc32 {VERIFY_ADDR:#x} {len(image):#x}", 60), "crc32")
+    if got != crc:
+        die(f"{name} read-back crc32 {got} != {crc}")
+    print(f"{name} verified (crc32 {got})")
+
+    if args.no_reset:
+        return
+    print("Resetting; waiting for login prompt")
+    port.write(b"reset\r")
+    i, log = port.expect([b"login:"], 60)
+    for line in log.splitlines():
+        if re.search(r"fwver|^U-Boot (SPL )?20|root=|EXT4-fs (error|warning)", line):
+            print("  " + line.strip())
+    print("Booted to login prompt" if i == 0 else "No login prompt within 60 s; check the console")
+
+
+if __name__ == "__main__":
+    main()

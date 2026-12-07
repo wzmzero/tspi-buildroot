@@ -1,0 +1,39 @@
+config BR2_PACKAGE_TSPI_LIBMALI
+	bool "tspi-libmali"
+	depends on BR2_aarch64
+	depends on BR2_TOOLCHAIN_USES_GLIBC
+	depends on BR2_INSTALL_LIBSTDCPP
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	select BR2_PACKAGE_HAS_LIBEGL
+	select BR2_PACKAGE_HAS_LIBGLES
+	select BR2_PACKAGE_HAS_LIBGBM
+	select BR2_PACKAGE_LIBGBM_HAS_FEATURE_FORMAT_MODIFIER_PLANE_COUNT
+	select BR2_PACKAGE_LIBGBM_HAS_FEATURE_DMA_BUF
+	select BR2_PACKAGE_LIBDRM
+	help
+	  Rockchip's binary Mali-G52 (Bifrost) user-space driver for
+	  RK3566/RK3568: EGL, OpenGL ES 2/3 and GBM, without a window
+	  system (render with GBM on DRM/KMS). Needs the bifrost kbase
+	  driver of the Rockchip vendor kernel.
+
+	  Buildroot's rockchip-mali package ships the G31 library and
+	  builds an out-of-tree kbase; this one installs only the G52
+	  library from JeffyCN/mirrors (libmali branch).
+
+if BR2_PACKAGE_TSPI_LIBMALI
+
+config BR2_PACKAGE_PROVIDES_LIBEGL
+	default "tspi-libmali"
+
+config BR2_PACKAGE_PROVIDES_LIBGLES
+	default "tspi-libmali"
+
+config BR2_PACKAGE_PROVIDES_LIBGBM
+	default "tspi-libmali"
+
+endif
+
+comment "tspi-libmali needs an aarch64 glibc toolchain w/ C++, threads"
+	depends on BR2_aarch64
+	depends on !BR2_TOOLCHAIN_USES_GLIBC || !BR2_INSTALL_LIBSTDCPP || \
+		!BR2_TOOLCHAIN_HAS_THREADS

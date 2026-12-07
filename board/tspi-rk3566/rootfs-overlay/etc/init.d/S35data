@@ -1,0 +1,59 @@
+#!/bin/sh
+#
+# Mount the eMMC data partition on /data, creating it on first boot.
+#
+# Partition 2 starts at a fixed 1 GiB and fills the rest of the eMMC. Writing
+# emmc.img again replaces the GPT, which drops this entry but not the data
+# beyond the image; the entry is then recreated at the same place and the
+# existing filesystem is kept. Only the system running from the eMMC does this.
+
+EMMC_HOST=fe310000.mmc
+DATA_START=2097152
+DATA_UUID=7f6e3a20-3566-4c4b-9f01-000000000003
+
+on_emmc() {
+	case "$(readlink -f "$1")" in
+	*/$EMMC_HOST/*) return 0 ;;
+	esac
+	return 1
+}
+
+start() {
+	on_emmc "/sys/dev/block/$(mountpoint -d /)" || return 0
+	disk=
+	for b in /sys/block/mmcblk[0-9]; do
+		on_emmc "$b/device" && disk=/dev/${b##*/}
+	done
+	part=${disk}p2
+
+	printf "Mounting /data: "
+	if [ ! -b "$part" ]; then
+		# Move the backup GPT from the end of the image to the end of the eMMC.
+		sfdisk --force --no-reread --relocate gpt-bak-std "$disk" >/dev/null 2>&1
+		echo "start=$DATA_START, type=linux, uuid=$DATA_UUID, name=data" |
+			sfdisk --force --no-reread --no-tell-kernel --append "$disk" >/dev/null 2>&1 &&
+			partx -a -n 2 "$disk" || { echo "FAIL (partition)"; return 1; }
+	fi
+	if [ "$(blkid -o value -s TYPE "$part")" != ext4 ]; then
+		mkfs.ext4 -q -L data "$part" || { echo "FAIL (mkfs)"; return 1; }
+	fi
+	e2fsck -p "$part" >/dev/null 2>&1
+	mkdir -p /data
+	mount -t ext4 "$part" /data && echo "OK" || echo "FAIL"
+}
+
+case "$1" in
+start)
+	start
+	;;
+stop)
+	mountpoint -q /data && umount /data
+	;;
+restart|reload)
+	"$0" stop
+	"$0" start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac

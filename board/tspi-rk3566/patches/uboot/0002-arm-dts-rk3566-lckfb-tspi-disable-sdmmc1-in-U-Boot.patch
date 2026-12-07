@@ -1,0 +1,30 @@
+From: wzmzero <ziqiwenwenwen@gmail.com>
+Subject: [PATCH] arm: dts: rk3566-lckfb-tspi: disable sdmmc1 in U-Boot
+
+sdmmc1 connects the on-board SDIO Wi-Fi module. U-Boot has no SDIO
+function drivers, and bootstd/efi_mgr probing every MMC device makes it
+try the module as a memory card, printing
+"Card did not respond to voltage select! : -110" on each boot. That
+message is easily mistaken for a TF card (sdmmc0) failure.
+
+Disable the controller in the U-Boot-only dtsi. Linux loads its own
+device tree and keeps the Wi-Fi interface.
+
+Upstream: not submitted
+Signed-off-by: wzmzero <ziqiwenwenwen@gmail.com>
+---
+--- a/arch/arm/dts/rk3566-lckfb-tspi-u-boot.dtsi
++++ b/arch/arm/dts/rk3566-lckfb-tspi-u-boot.dtsi
+@@ -9,3 +9,12 @@
+ &rgb_led_b {
+ 	default-state = "off";
+ };
++
++/*
++ * sdmmc1 carries the SDIO Wi-Fi module, which U-Boot cannot use. Probing it
++ * as a memory card prints "Card did not respond to voltage select! : -110"
++ * on every boot. Linux uses its own device tree and still enables it.
++ */
++&sdmmc1 {
++	status = "disabled";
++};
